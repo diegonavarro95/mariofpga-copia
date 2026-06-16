@@ -1,0 +1,205 @@
+clc; clear; close all;
+
+% =========================================================================
+% 1. CARGA DEL MODELO CNN
+% =========================================================================
+if ~exist('cnn_mario.mat', 'file')
+    error('No se encuentra cnn_mario.mat en el directorio actual.');
+end
+load('cnn_mario.mat');
+
+% =========================================================================
+% 2. COMUNICACIÓN SERIAL
+% =========================================================================
+s = serialport("COM7", 115200);
+
+% =========================================================================
+% 3. INTERFAZ GRÁFICA
+% =========================================================================
+estado_inicial.modo = 2;
+fig = figure('Name', 'Control Multiplexado Mario', ...
+             'NumberTitle', 'off', ...
+             'MenuBar', 'none', ...
+             'ToolBar', 'none', ...
+             'Color', [0.1 0.1 0.1], ...
+             'KeyPressFcn', @(src, e) kD(src, e, s), ...
+             'KeyReleaseFcn', @(src, e) kU(src, e, s));
+
+ui_texto = uicontrol('Style', 'text', 'String', 'CARGANDO...', ...
+          'Units', 'normalized', 'Position', [0.05 0.3 0.9 0.4], ...
+          'FontSize', 16, 'FontWeight', 'bold', ...
+          'ForegroundColor', [0 1 0], ...
+          'BackgroundColor', [0.1 0.1 0.1]);
+estado_inicial.hTexto = ui_texto;
+fig.UserData = estado_inicial;
+actualizar_interfaz(fig);
+
+% =========================================================================
+% 4. MICRÓFONO
+% =========================================================================
+adr = audioDeviceReader('SampleRate', 16000, ...
+                        'SamplesPerFrame', 512, ...
+                        'Device', 'Micrófono (2- OXS GH02)');
+setup(adr);
+
+% =========================================================================
+% VARIABLES PARA AUDIO
+% =========================================================================
+buffer_audio = zeros(16000, 1);
+ultimo_comando = "";
+ultimo_envio = tic;
+
+disp('--> Sistema listo. Da clic en la ventana y usa 1, 2 o 3 para cambiar de modo.');
+
+% =========================================================================
+% 5. BUCLE PRINCIPAL
+% =========================================================================
+while ishandle(fig)
+    estado_actual = fig.UserData;
+
+    % =====================================================================
+    // MODO VOZ
+    % =====================================================================
+    if estado_actual.modo == 1
+        audio_nuevo = adr();
+        
+        % Buffer deslizante de 1 segundo
+        buffer_audio = [buffer_audio(length(audio_nuevo)+1:end); audio_nuevo];
+        audio = buffer_audio;
+        
+        % --- CONFIGURACIÓN PARA RUIDO DE EXPOSICIÓN ---
+        % 1. Evaluar la energía CRUDA (sin normalizar) para evitar amplificar ruido
+        energia_cruda = mean(audio.^2);
+        
+        % 2. UMBRAL DE RUIDO (Noise Gate)
+        % Si el salón hace mucho ruido, puedes subir este valor a 0.010 o 0.020.
+        if energia_cruda > 0.005
+            
+            % Normalización (Solo ocurre si confirmamos que es una voz cercana)
+            if max(abs(audio)) > 0
+                audio = audio / max(abs(audio));
+            end
+            
+            % Pre-énfasis
+            audio_procesado = filter([1 -0.97], 1, audio);
+            
+            % MFCC
+            coefs = mfcc(audio_procesado, 16000, ...
+                         'Window', hamming(400, 'periodic'), ...
+                         'OverlapLength', 240, ...
+                         'NumCoeffs', 13, ...
+                         'LogEnergy', 'Ignore')';
+                         
+            % Entrada CNN
+            X_input = zeros(input_height, input_width, 1, 1, 'single');
+            lim = min(size(coefs, 2), input_width);
+            X_input(:, 1:lim, 1, 1) = coefs(:, 1:lim);
+            X_n = (X_input - reshape(media_train, [], 1)) ./ reshape(std_train, [], 1);
+            
+            [pred, scores] = classify(red, X_n);
+            max_score = max(scores);
+            comando_voz = string(pred);
+            
+            % Validar el comando con umbral de seguridad
+            if max_score > 0.95
+                % Permitir cambio de comando, o repetir "up" si pasó el cooldown (ej. 0.7s)
+                if (comando_voz ~= ultimo_comando) || (comando_voz == "up" && toc(ultimo_envio) > 0.7)
+                    % Imprimimos la energía cruda para que puedas calibrar el micrófono en el evento
+                    fprintf('  [VOZ] %s (%.1f%%) | Energía: %.4f\n', upper(comando_voz), max_score * 100, energia_cruda);
+                    
+                    switch comando_voz
+                        case "right"
+                            write(s, "r", "char");
+                        case "left"
+                            write(s, "l", "char");
+                        case "stop"
+                            write(s, "s", "char");
+                        case "up"
+                            write(s, "j", "char");
+                    end
+                    ultimo_comando = comando_voz;
+                    ultimo_envio = tic;
+                end
+            end
+        else
+            % Si la energía es baja (silencio o ruido de fondo), libera el bloqueo
+            ultimo_comando = "";
+        end
+    else
+        pause(0.001);
+    end
+    drawnow limitrate;
+end
+disp('--> Simulación finalizada.');
+
+% =========================================================================
+% FUNCIONES
+% =========================================================================
+function actualizar_interfaz(fig)
+    estado = fig.UserData;
+    txt = estado.hTexto;
+    instrucciones = sprintf('\n\n[1] MODO VOZ  |  [2] MODO TECLADO PC  |  [3] MODO NEXYS HARDWARE');
+    switch estado.modo
+        case 1
+            txt.String = ['CONTROL ACTIVO: RED NEURONAL (VOZ)' instrucciones];
+            txt.ForegroundColor = [0 1 1];
+        case 2
+            txt.String = ['CONTROL ACTIVO: TECLADO (A, D, ESPACIO, SHIFT)' instrucciones];
+            txt.ForegroundColor = [0 1 0];
+        case 3
+            txt.String = ['CONTROL ACTIVO: NEXYS VIDEO (BOTONES FÍSICOS)' instrucciones];
+            txt.ForegroundColor = [1 0.5 0];
+    end
+end
+
+function kD(src, e, s)
+    estado = src.UserData;
+    % Cambio de modo
+    if strcmp(e.Key, '1') && estado.modo ~= 1
+        estado.modo = 1;
+        src.UserData = estado;
+        actualizar_interfaz(src);
+        disp('>> CAMBIO DE MODO: VOZ');
+        write(s, "s", "char");
+        return;
+    elseif strcmp(e.Key, '2') && estado.modo ~= 2
+        estado.modo = 2;
+        src.UserData = estado;
+        actualizar_interfaz(src);
+        disp('>> CAMBIO DE MODO: TECLADO');
+        write(s, "s", "char");
+        return;
+    elseif strcmp(e.Key, '3') && estado.modo ~= 3
+        estado.modo = 3;
+        src.UserData = estado;
+        actualizar_interfaz(src);
+        disp('>> CAMBIO DE MODO: NEXYS');
+        write(s, "s", "char");
+        return;
+    end
+    % Control teclado
+    if estado.modo == 2
+        switch e.Key
+            case 'd'
+                write(s, "r", "char");
+            case 'a'
+                write(s, "l", "char");
+            case 'space'
+                write(s, "j", "char");
+            case 'shift'
+                write(s, "c", "char");
+        end
+    end
+end
+
+function kU(src, e, s)
+    estado = src.UserData;
+    if estado.modo == 2
+        switch e.Key
+            case {'a', 'd'}
+                write(s, "s", "char");
+            case 'shift'
+                write(s, "x", "char");
+        end
+    end
+end
